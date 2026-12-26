@@ -23,6 +23,10 @@ from typing import Any, cast
 from sqlalchemy import Table, bindparam, delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from lean_explore.extract.informalize.docstrings import (
+    docstring_fingerprint,
+    is_docstring_fingerprint,
+)
 from lean_explore.extract.informalize.substance import substance_digest
 from lean_explore.extract.informalize.targets import (
     DECLARATION_COLUMNS,
@@ -101,6 +105,8 @@ def check(
     if recorded is None:
         return True, None
     fingerprint, quoted = recorded
+    if is_docstring_fingerprint(fingerprint):
+        return fingerprint != docstring_fingerprint(row[4]), None
     if quoted is None:
         target = build_target(row, contexts, terms)
         if target.fingerprint != fingerprint:
@@ -291,7 +297,14 @@ async def clear_stale_descriptions(
         row = tuple(page_row)
         name = row[1]
         is_stale, names = check(row, recorded.get(name), contexts, terms)
-        if name in rebound:
+        stored = recorded.get(name)
+        copied = stored is not None and is_docstring_fingerprint(stored[0])
+        if copied:
+            # A copied docstring depends on the docstring alone: not on what
+            # the statement refers to, nor on whether its code is the same.
+            if is_stale:
+                stale.append((row[0], name))
+        elif name in rebound:
             stale.append((row[0], name))
         elif is_stale and _same_substance(row, contexts, before):
             quoted = json.loads(recorded[name][1] or "[]")

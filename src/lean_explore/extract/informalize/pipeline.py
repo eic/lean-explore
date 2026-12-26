@@ -27,6 +27,7 @@ from sqlalchemy import ColumnElement, and_, case, false, or_, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from lean_explore.extract._cache import discover_database_files
+from lean_explore.extract.informalize import docstrings
 from lean_explore.extract.informalize.generation import (
     InformalizationCache,
     InformalizationResult,
@@ -308,7 +309,8 @@ async def informalize_declarations(
 
     Args:
         search_db_engine: Async database engine for search database (Declaration table)
-        provider: Model provider: ``openrouter``, ``codex`` or ``claude``.
+        provider: Model provider: ``openrouter``, ``codex`` or ``claude``; or
+            ``docstring``, which asks no model and copies each docstring.
         model: Model to use; None selects the provider's default.
         reasoning_effort: Reasoning effort to request; None selects the
             provider's default.
@@ -348,6 +350,16 @@ async def informalize_declarations(
     )
 
     ranks = _package_ranks(packages)
+    if provider == docstrings.PROVIDER and generator is None:
+        async with AsyncSession(search_db_engine, expire_on_commit=False) as session:
+            rows = await _get_rows_to_process(session, limit, ranks)
+            rows = [row for row in rows if row[1] not in exclude]
+            if rows:
+                await _ensure_fingerprint_table(session)
+                await docstrings.describe_from_docstrings(
+                    session, rows, commit_batch_size
+                )
+        return
     logger.info("Discovering existing databases for cache...")
     cache = load_informalization_cache(discover_database_files())
 
