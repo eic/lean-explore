@@ -6,6 +6,7 @@ run the MCP server, and manage local data.
 
 import asyncio
 import logging
+from pathlib import Path
 
 import httpx
 import typer
@@ -119,12 +120,20 @@ def mcp_serve_command(
         help="Logging level for stderr output (DEBUG, INFO, WARNING, ERROR).",
         case_sensitive=False,
     ),
+    data_dir: Path | None = typer.Option(
+        None,
+        "--data-dir",
+        help="With the local backend: a directory holding lean_explore.db and "
+        "its index files to serve in place of the data from `data fetch`.",
+    ),
 ):
     """Launch the Lean Explore MCP (Model Context Protocol) server."""
     del api_key_override
     from lean_explore.mcp.server import run_server
 
-    run_server(backend=backend.lower(), log_level=log_level.upper())
+    run_server(
+        backend=backend.lower(), log_level=log_level.upper(), data_directory=data_dir
+    )
 
 
 if __name__ == "__main__":

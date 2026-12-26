@@ -13,6 +13,7 @@ import argparse
 import asyncio
 import logging
 import sys
+from pathlib import Path
 
 from rich.console import Console as RichConsole
 
@@ -55,6 +56,16 @@ def _parse_arguments() -> argparse.Namespace:
         help=(
             "Specifies the backend to use: 'api' for remote API, 'local' for local"
             " data."
+        ),
+    )
+    parser.add_argument(
+        "--data-dir",
+        type=Path,
+        default=None,
+        help=(
+            "With the local backend: a directory holding lean_explore.db and its"
+            " index files, such as one built by `python -m lean_explore.extract`,"
+            " to serve in place of the data downloaded by `data fetch`."
         ),
     )
     parser.add_argument(
@@ -102,11 +113,25 @@ def _missing_local_data_message() -> str | None:
     )
 
 
-def build_backend(backend: str) -> SearchBackend:
+def _missing_directory_data_message(data_directory: Path) -> str | None:
+    """Describe what a given data directory lacks, or return None."""
+    database = data_directory / "lean_explore.db"
+    if database.exists():
+        return None
+    return (
+        "The data directory for the local backend has no database.\n"
+        f"Missing: database file at {database.resolve()}"
+    )
+
+
+def build_backend(backend: str, data_directory: Path | None = None) -> SearchBackend:
     """Create the backend service used by the MCP tools.
 
     Args:
         backend: Either "api" for the remote API or "local" for downloaded data.
+        data_directory: With the local backend, a directory holding
+            ``lean_explore.db`` and its index files to serve in place of the
+            downloaded data.
 
     Returns:
         The initialized backend service.
@@ -123,7 +148,10 @@ def build_backend(backend: str) -> SearchBackend:
     if backend != "local":
         raise BackendInitializationError(f"Unknown backend '{backend}'.")
 
-    missing_data_message = _missing_local_data_message()
+    if data_directory is None:
+        missing_data_message = _missing_local_data_message()
+    else:
+        missing_data_message = _missing_directory_data_message(data_directory)
     if missing_data_message:
         raise BackendInitializationError(missing_data_message)
 
@@ -131,6 +159,13 @@ def build_backend(backend: str) -> SearchBackend:
         # Imported lazily: loading the local search stack pulls in FAISS.
         from lean_explore.search import SearchEngine, Service
 
+        if data_directory is not None:
+            database = (data_directory / "lean_explore.db").resolve()
+            engine = SearchEngine(
+                db_url=f"sqlite+aiosqlite:///{database}",
+                data_directory=data_directory,
+            )
+            return Service(engine=engine)
         # use_local_data=False reads the data downloaded by `data fetch`.
         return Service(engine=SearchEngine(use_local_data=False))
     except (FileNotFoundError, RuntimeError) as error:
@@ -139,7 +174,9 @@ def build_backend(backend: str) -> SearchBackend:
         ) from error
 
 
-def run_server(backend: str, log_level: str = "ERROR") -> None:
+def run_server(
+    backend: str, log_level: str = "ERROR", data_directory: Path | None = None
+) -> None:
     """Start the MCP server over stdio and block until it exits.
 
     Exits the process with status 1 if the backend cannot be initialized or the
@@ -148,12 +185,19 @@ def run_server(backend: str, log_level: str = "ERROR") -> None:
     Args:
         backend: Either "api" or "local".
         log_level: Name of the logging level for stderr output.
+        data_directory: With the local backend, a directory of data to serve
+            in place of the downloaded data.
     """
+    if data_directory is not None and backend != "local":
+        _get_error_console().print(
+            "Error: --data-dir needs the local backend.", markup=False
+        )
+        sys.exit(1)
     _configure_logging(log_level)
     logger.info("Starting Lean Explore MCP Server with backend: %s", backend)
 
     try:
-        service = build_backend(backend)
+        service = build_backend(backend, data_directory)
         attach_backend(mcp_app, service)
     except BackendInitializationError as error:
         _get_error_console().print(f"Error: {error}", markup=False)
@@ -177,7 +221,9 @@ def run_server(backend: str, log_level: str = "ERROR") -> None:
 def main() -> None:
     """Parse command-line arguments and run the MCP server."""
     args = _parse_arguments()
-    run_server(backend=args.backend, log_level=args.log_level)
+    run_server(
+        backend=args.backend, log_level=args.log_level, data_directory=args.data_dir
+    )
 
 
 if __name__ == "__main__":
