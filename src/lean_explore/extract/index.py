@@ -16,7 +16,7 @@ from pathlib import Path
 import bm25s
 import faiss
 import numpy as np
-from sqlalchemy import Engine, create_engine, select
+from sqlalchemy import Engine, LargeBinary, create_engine, func, select, type_coerce
 from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlalchemy.orm import Session
 
@@ -104,15 +104,33 @@ def _load_embeddings_from_database(
         is a numpy array of shape (num_declarations, embedding_dimension).
     """
     column = getattr(Declaration, embedding_field)
-    stmt = select(Declaration.id, column).where(column.isnot(None))
-    rows = list(session.execute(stmt).all())
+    # Read the stored bytes as they are. Decoding each embedding into a list of
+    # Python floats first takes about 32 bytes per number, eight times the
+    # array that is built from them.
+    stored = type_coerce(column, LargeBinary)
+    count = session.execute(
+        select(func.count()).select_from(Declaration).where(column.isnot(None))
+    ).scalar_one()
 
-    if not rows:
+    if not count:
         logger.warning("No declarations found with %s", embedding_field)
         return [], np.array([])
 
-    declaration_ids = [row.id for row in rows]
-    embeddings_array = np.array([row[1] for row in rows], dtype=np.float32)
+    stmt = (
+        select(Declaration.id, stored)
+        .where(column.isnot(None))
+        .order_by(Declaration.id)
+    )
+    declaration_ids: list[int] = []
+    embeddings_array: np.ndarray | None = None
+    for declaration_id, blob in session.execute(stmt).yield_per(10000):
+        vector = np.frombuffer(blob, dtype=np.float32)
+        if embeddings_array is None:
+            embeddings_array = np.empty((count, vector.shape[0]), dtype=np.float32)
+        embeddings_array[len(declaration_ids)] = vector
+        declaration_ids.append(declaration_id)
+    assert embeddings_array is not None
+    embeddings_array = embeddings_array[: len(declaration_ids)]
 
     logger.info(
         "Loaded %d embeddings with dimension %d",
