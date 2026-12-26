@@ -91,6 +91,24 @@ class TestBuildBackend:
         engine_class.assert_called_once_with(use_local_data=False)
         assert backend.engine is engine_class.return_value
 
+    def test_local_backend_with_a_data_directory(self, tmp_path: Path):
+        """A given directory is served in place of the downloaded data."""
+        database = tmp_path / "lean_explore.db"
+        database.touch()
+        with patch("lean_explore.search.engine.SearchEngine") as engine_class:
+            backend = build_backend("local", tmp_path)
+
+        engine_class.assert_called_once_with(
+            db_url=f"sqlite+aiosqlite:///{database.resolve()}",
+            data_directory=tmp_path,
+        )
+        assert backend.engine is engine_class.return_value
+
+    def test_data_directory_without_a_database(self, tmp_path: Path):
+        """A directory with no database is named in the error."""
+        with pytest.raises(BackendInitializationError, match="lean_explore.db"):
+            build_backend("local", tmp_path)
+
     def test_local_backend_initialization_failure(self, tmp_path: Path):
         """Engine errors such as missing index files are reported, not raised raw."""
         database = tmp_path / "lean_explore.db"
@@ -161,4 +179,4 @@ def test_main_passes_arguments_to_run_server():
     ):
         main()
 
-    run.assert_called_once_with(backend="local", log_level="INFO")
+    run.assert_called_once_with(backend="local", log_level="INFO", data_directory=None)

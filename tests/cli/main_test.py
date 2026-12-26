@@ -149,7 +149,9 @@ class TestMcpServeCommand:
             result = runner.invoke(app, ["mcp", "serve", *arguments])
 
         assert result.exit_code == 0
-        run_server.assert_called_once_with(backend=backend, log_level=log_level)
+        run_server.assert_called_once_with(
+            backend=backend, log_level=log_level, data_directory=None
+        )
 
     def test_propagates_server_exit_code(self):
         """A server that exits with an error makes the command fail."""
