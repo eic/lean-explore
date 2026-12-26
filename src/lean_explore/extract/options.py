@@ -79,9 +79,12 @@ _EMBEDDING_OPTIONS = [
 _INFORMALIZE_OPTIONS = [
     click.option(
         "--informalize-provider",
-        type=click.Choice(["openrouter", "codex", "codex-server", "claude"]),
+        type=click.Choice(
+            ["openrouter", "codex", "codex-server", "claude", "docstring"]
+        ),
         default="openrouter",
-        help="Model provider: the OpenRouter API, or the Codex or Claude CLI",
+        help="Model provider: the OpenRouter API, or the Codex or Claude CLI; "
+        "docstring asks no model and uses each docstring as the description",
     ),
     click.option(
         "--informalize-model",
