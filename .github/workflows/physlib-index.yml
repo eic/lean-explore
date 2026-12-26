@@ -1,0 +1,118 @@
+name: Physlib search index
+
+# Builds a search index of Physlib with no language model: each declaration is
+# described by its own docstring. Start it by hand with the Physlib commit to
+# index; a push that changes this file runs it at the default commit.
+
+on:
+  workflow_dispatch:
+    inputs:
+      physlib_ref:
+        description: Physlib commit to index (40 hexadecimal digits)
+        required: true
+        default: d577e9393539346decbdec8d38553ed9aa9fdd24
+  push:
+    branches:
+      - eic-integration
+    paths:
+      - ".github/workflows/physlib-index.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  index:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      PHYSLIB_REF: ${{ inputs.physlib_ref || 'd577e9393539346decbdec8d38553ed9aa9fdd24' }}
+      LEAN_EXPLORE_DATA_DIR: ${{ github.workspace }}/data
+      HF_HUB_DISABLE_XET: "1"
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Check the commit
+        run: |
+          echo "$PHYSLIB_REF" | grep -Eq '^[0-9a-f]{40}$'
+
+      - name: Set up Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install
+        run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -e ".[extract]"
+          pip install ./src/lean_explore/parser/crates/lean-source-py
+
+      - name: Write the registry
+        run: |
+          cat > registry.json <<JSON
+          {"version": 1, "packages": [{
+            "name": "physlib",
+            "repo": "https://github.com/leanprover-community/physlib",
+            "ref": "$PHYSLIB_REF",
+            "licence": "Apache-2.0",
+            "module_prefixes": ["Physlib", "PhyslibAlpha", "QuantumInfo"]}]}
+          JSON
+
+      # An earlier index: embeddings are reused for docstrings that did not change.
+      - name: Restore the earlier index
+        uses: actions/cache@v4
+        with:
+          path: data
+          key: physlib-index-${{ env.PHYSLIB_REF }}-${{ github.run_id }}
+          restore-keys: |
+            physlib-index-${{ env.PHYSLIB_REF }}-
+            physlib-index-
+
+      - name: Restore the embedding model
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: huggingface-qwen3-embedding-0.6b
+
+      - name: Parse
+        run: |
+          python -m lean_explore.extract --registry registry.json \
+            --run-doc-gen4 --parse-docs --no-informalize --no-embeddings --no-index
+
+      - name: Describe from docstrings
+        run: |
+          python -m lean_explore.extract --registry registry.json \
+            --no-parse-docs --informalize --informalize-provider docstring \
+            --no-embeddings --no-index
+
+      - name: Embed
+        run: |
+          python -m lean_explore.extract --registry registry.json \
+            --no-parse-docs --no-informalize --embeddings --no-index
+
+      - name: Build the indices
+        run: |
+          python -m lean_explore.extract --registry registry.json \
+            --no-parse-docs --no-informalize --no-embeddings --index
+
+      - name: Keep and pack the newest extraction
+        run: |
+          newest="$(ls -d data/*/ | sort | tail -1)"
+          for directory in data/*/; do
+            [ "$directory" = "$newest" ] || rm -rf "$directory"
+          done
+          du -sh "$newest"* | sort -h
+          tar -C "$newest" --exclude=.lock -czf physlib-index.tar.gz .
+          ls -l physlib-index.tar.gz
+
+      - name: Upload the index
+        uses: actions/upload-artifact@v4
+        with:
+          name: physlib-index-${{ env.PHYSLIB_REF }}
+          path: physlib-index.tar.gz
+          retention-days: 30
