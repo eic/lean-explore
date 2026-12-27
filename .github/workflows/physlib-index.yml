@@ -3,6 +3,18 @@ name: Physlib search index
 # Builds a search index of Physlib with no language model: each declaration is
 # described by its own docstring. Start it by hand with the Physlib commit to
 # index; a push that changes this file runs it at the default commit.
+#
+# The finished index is also kept in an S3 bucket, and the next run starts from
+# the newest one there, so only docstrings that changed are embedded again. That
+# part is off until the repository has the variables
+# LAKE_CACHE_ARTIFACT_ENDPOINT (signed uploads) and
+# LAKE_CACHE_ARTIFACT_ENDPOINT_PUBLIC (anonymous reads) and the secret
+# LAKE_CACHE_KEY ("<access key>:<secret key>"); the names are those of the
+# bucket's other users, so one set of values serves both.
+#
+# Objects, under <endpoint>/eic/lean-explore/physlib-index/:
+#   <Physlib commit>.tar.gz   one index
+#   latest.json               {"physlib_ref", "sha256", "size"} of the newest
 
 on:
   workflow_dispatch:
@@ -20,10 +32,20 @@ on:
 permissions:
   contents: read
 
+# One at a time: a second run would embed everything the first has not saved yet.
+concurrency:
+  group: physlib-index
+  cancel-in-progress: false
+
+env:
+  BUCKET_PREFIX: eic/lean-explore/physlib-index
+
 jobs:
   index:
     runs-on: ubuntu-latest
     timeout-minutes: 240
+    outputs:
+      packed: ${{ steps.pack.outputs.packed }}
     env:
       PHYSLIB_REF: ${{ inputs.physlib_ref || 'd577e9393539346decbdec8d38553ed9aa9fdd24' }}
       LEAN_EXPLORE_DATA_DIR: ${{ github.workspace }}/data
@@ -72,6 +94,42 @@ jobs:
           restore-keys: |
             physlib-index-${{ env.PHYSLIB_REF }}-
             physlib-index-
+
+      # With no index from an earlier run on this repository, take the newest published one.
+      # Any failure here only means every docstring is embedded again.
+      - name: Restore the published index
+        env:
+          PUBLIC_ENDPOINT: ${{ vars.LAKE_CACHE_ARTIFACT_ENDPOINT_PUBLIC }}
+        run: |
+          if ls data/*/lean_explore.db > /dev/null 2>&1; then
+            echo "an earlier index is already here"; exit 0
+          fi
+          [ -n "$PUBLIC_ENDPOINT" ] || { echo "no public endpoint configured"; exit 0; }
+          base="${PUBLIC_ENDPOINT%/}/$BUCKET_PREFIX"
+          fetch() { curl -sSf --connect-timeout 15 --retry 3 --max-time "$1" "$2" -o "$3"; }
+          fetch 60 "$base/latest.json" latest.json || { echo "no published index"; exit 0; }
+          read -r ref sha <<< "$(python - <<'PY'
+          import json, re
+          latest = json.load(open("latest.json"))
+          ref, sha = latest["physlib_ref"], latest["sha256"]
+          assert re.fullmatch(r"[0-9a-f]{40}", ref) and re.fullmatch(r"[0-9a-f]{64}", sha)
+          print(ref, sha)
+          PY
+          )" || { echo "::warning::latest.json is not in the expected form"; exit 0; }
+          fetch 900 "$base/$ref.tar.gz" published.tar.gz \
+            || { echo "::warning::could not download the index of $ref"; exit 0; }
+          echo "$sha  published.tar.gz" | sha256sum -c - \
+            || { echo "::warning::the published index does not match latest.json"; exit 0; }
+          # Only plain files and directories below the target directory.
+          if tar -tzvf published.tar.gz | awk '{print substr($1,1,1), $NF}' \
+              | grep -Ev '^[-d] \./[A-Za-z0-9._/-]*$' | grep -v '^[-d] \./$' | grep -q . \
+              || tar -tzf published.tar.gz | grep -q '\.\.'; then
+            echo "::warning::the published archive holds an unexpected entry"; exit 0
+          fi
+          mkdir -p data/00000000_000000
+          tar -C data/00000000_000000 --no-same-owner -xzf published.tar.gz
+          rm published.tar.gz
+          echo "restored the published index of Physlib $ref"
 
       - name: Restore the embedding model
         uses: actions/cache@v4
@@ -126,6 +184,7 @@ jobs:
             --no-parse-docs --no-informalize --no-embeddings --index
 
       - name: Keep and pack the newest extraction
+        id: pack
         run: |
           newest="$(ls -d data/*/ | sort | tail -1)"
           for directory in data/*/; do
@@ -134,6 +193,7 @@ jobs:
           du -sh "$newest"* | sort -h
           tar -C "$newest" --exclude=.lock -czf physlib-index.tar.gz .
           ls -l physlib-index.tar.gz
+          echo "packed=true" >> "$GITHUB_OUTPUT"
 
       - name: Upload the index
         uses: actions/upload-artifact@v4
@@ -141,3 +201,85 @@ jobs:
           name: physlib-index-${{ env.PHYSLIB_REF }}
           path: physlib-index.tar.gz
           retention-days: 30
+
+  # The only job that holds the bucket key. It checks out nothing and runs nothing from
+  # the repository or from the archive: it checks the one file the index job produced,
+  # then uploads it with curl.
+  publish:
+    needs: index
+    if: ${{ needs.index.outputs.packed == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PHYSLIB_REF: ${{ inputs.physlib_ref || 'd577e9393539346decbdec8d38553ed9aa9fdd24' }}
+    steps:
+      - name: Download the index
+        uses: actions/download-artifact@v4
+        with:
+          name: physlib-index-${{ env.PHYSLIB_REF }}
+          path: staging
+
+      - name: Check the file and describe it
+        id: check
+        run: |
+          set -euo pipefail
+          echo "$PHYSLIB_REF" | grep -Eq '^[0-9a-f]{40}$'
+          [ "$(find staging -mindepth 1 | wc -l)" = 1 ] && [ -f staging/physlib-index.tar.gz ] \
+            && [ ! -L staging/physlib-index.tar.gz ] \
+            || { echo "::error::expected exactly one regular file, physlib-index.tar.gz"; exit 1; }
+          size="$(stat -c %s staging/physlib-index.tar.gz)"
+          [ "$size" -gt 1000000 ] && [ "$size" -lt 2000000000 ] \
+            || { echo "::error::unexpected archive size $size"; exit 1; }
+          gzip -t staging/physlib-index.tar.gz
+          sha="$(sha256sum staging/physlib-index.tar.gz | cut -d' ' -f1)"
+          printf '{"physlib_ref": "%s", "sha256": "%s", "size": %s}\n' "$PHYSLIB_REF" "$sha" "$size" \
+            > latest.json
+          cat latest.json
+
+      - name: Publish to the bucket
+        id: upload
+        env:
+          S3_ENDPOINT: ${{ vars.LAKE_CACHE_ARTIFACT_ENDPOINT }}
+          KEY_RAW: ${{ secrets.LAKE_CACHE_KEY }}
+        run: |
+          set -euo pipefail
+          [ -n "$S3_ENDPOINT" ] || { echo "::notice::no upload endpoint configured; not published"; exit 0; }
+          SECRET="${KEY_RAW%"${KEY_RAW##*[![:space:]]}"}"
+          [ -n "$SECRET" ] || { echo "::notice::no LAKE_CACHE_KEY secret; not published"; exit 0; }
+          echo "::add-mask::$SECRET"
+          base="${S3_ENDPOINT%/}/$BUCKET_PREFIX"
+          put() {  # <file> <content type> <url> <max seconds>
+            local attempt code
+            for attempt in 1 2 3 4 5 6; do
+              code="$(curl -sS -o /dev/null -w '%{http_code}' --http1.1 \
+                --connect-timeout 15 --speed-limit 1024 --speed-time 60 --max-time "$4" \
+                --aws-sigv4 aws:amz:auto:s3 --user "$SECRET" \
+                -X PUT -T "$1" -H "Content-Type: $2" "$3")" || code="$code, curl exit $?"
+              [ "$code" = 200 ] && return 0
+              echo "::warning::PUT ${1##*/} got $code (attempt $attempt of 6)"
+              [ "$attempt" = 6 ] || sleep $((5 * attempt))
+            done
+            echo "::error::PUT ${1##*/} failed 6 times"
+            return 1
+          }
+          # The pointer goes last, so it never names an archive that is not there.
+          put staging/physlib-index.tar.gz application/gzip "$base/$PHYSLIB_REF.tar.gz" 900
+          put latest.json application/json "$base/latest.json" 120
+          echo "uploaded=true" >> "$GITHUB_OUTPUT"
+
+      - name: Confirm the pointer on the public endpoint
+        if: ${{ steps.upload.outputs.uploaded == 'true' }}
+        env:
+          PUBLIC_ENDPOINT: ${{ vars.LAKE_CACHE_ARTIFACT_ENDPOINT_PUBLIC }}
+        run: |
+          [ -n "$PUBLIC_ENDPOINT" ] || { echo "::warning::no public endpoint configured; not confirmed"; exit 0; }
+          for attempt in 1 2 3 4 5 6; do
+            if curl -sSf --connect-timeout 15 --max-time 60 \
+                "${PUBLIC_ENDPOINT%/}/$BUCKET_PREFIX/latest.json" -o public.json \
+                && cmp -s public.json latest.json; then
+              echo "::notice::published the index of Physlib $PHYSLIB_REF"; exit 0
+            fi
+            [ "$attempt" = 6 ] || sleep 10
+          done
+          echo "::error::latest.json did not become publicly readable; check the bucket policy for $BUCKET_PREFIX"
+          exit 1
