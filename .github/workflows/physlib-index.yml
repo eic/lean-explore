@@ -226,15 +226,15 @@ jobs:
           import os, time, torch
           from sentence_transformers import SentenceTransformer
           from lean_explore.util.embedding_client import model_revision
-          name = "Qwen/Qwen3-Embedding-0.6B"
-          print("model revision", model_revision(name))
+          model_id = "Qwen/Qwen3-Embedding-0.6B"
+          print("model revision", model_revision(model_id))
           flags = open("/proc/cpuinfo").read()
           print("threads", torch.get_num_threads())
           print("cpu features", [f for f in ("avx2", "avx512f", "avx512_bf16", "amx_tile") if f in flags])
           texts = [" ".join(f"word{i}" for i in range(60))] * 8
           rates = {}
           for name, kwargs in (("default", {}), ("float32", {"model_kwargs": {"torch_dtype": torch.float32}})):
-              model = SentenceTransformer(name, device="cpu", revision=model_revision(name), **kwargs)
+              model = SentenceTransformer(model_id, device="cpu", revision=model_revision(model_id), **kwargs)
               model.max_seq_length = 512
               model.encode(texts[:1], batch_size=8)
               start = time.time()
