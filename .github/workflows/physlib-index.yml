@@ -1,8 +1,14 @@
 name: Physlib search index
 
 # Builds a search index of Physlib with no language model: each declaration is
-# described by its own docstring. Start it by hand with the Physlib commit to
-# index; a push that changes this file runs it at the default commit.
+# described by its own docstring.
+#
+# Which Physlib commit: the one eic/EpsilonEridani pins on its main branch (the
+# Physlib entry of its lake-manifest.json), read anonymously. Every hour the
+# workflow looks that commit up and builds its index only if there is none yet
+# (in the bucket, or with no bucket, as an artifact of an earlier run here).
+# Starting it by hand does the same look-up; give a commit to index that one
+# instead, or set `force` to rebuild. A push that changes this file always builds.
 #
 # The finished index is also kept in an S3 bucket, and the next run starts from
 # the newest one there, so only docstrings that changed are embedded again. That
@@ -20,9 +26,15 @@ on:
   workflow_dispatch:
     inputs:
       physlib_ref:
-        description: Physlib commit to index (40 hexadecimal digits)
-        required: true
-        default: d577e9393539346decbdec8d38553ed9aa9fdd24
+        description: Physlib commit to index (40 hexadecimal digits); empty for the one EpsilonEridani pins
+        required: false
+        default: ""
+      force:
+        description: Build even if an index of that commit exists
+        type: boolean
+        default: false
+  schedule:
+    - cron: "23 * * * *"
   push:
     branches:
       - eic-integration
@@ -31,6 +43,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 # One at a time: a second run would embed everything the first has not saved yet.
 concurrency:
@@ -39,15 +52,71 @@ concurrency:
 
 env:
   BUCKET_PREFIX: eic/lean-explore/physlib-index
+  PINS_URL: https://raw.githubusercontent.com/eic/EpsilonEridani/main/lake-manifest.json
 
 jobs:
+  # Decides which commit to index and whether there is anything to do. Checks out nothing.
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      ref: ${{ steps.resolve.outputs.ref }}
+      build: ${{ steps.resolve.outputs.build }}
+    steps:
+      - name: Find the commit and look for its index
+        id: resolve
+        env:
+          GIVEN_REF: ${{ inputs.physlib_ref }}
+          FORCE: ${{ github.event_name == 'push' || inputs.force == true }}
+          PUBLIC_ENDPOINT: ${{ vars.LAKE_CACHE_ARTIFACT_ENDPOINT_PUBLIC }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ref="$GIVEN_REF"
+          if [ -z "$ref" ]; then
+            curl -fsS --retry 3 --max-time 60 -o manifest.json "$PINS_URL"
+            ref="$(python3 -c 'import json, sys
+          found = [p["rev"] for p in json.load(open(sys.argv[1]))["packages"] if p["name"] == "Physlib"]
+          assert len(found) == 1, found
+          print(found[0])' manifest.json)"
+          fi
+          echo "$ref" | grep -Eq '^[0-9a-f]{40}$' \
+            || { echo "::error::not a full commit id: $ref"; exit 1; }
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+          # Is there an index of this commit already? Anything but a clear yes builds.
+          have=false
+          if [ -n "$PUBLIC_ENDPOINT" ]; then
+            code="$(curl -sS -I -o /dev/null -w '%{http_code}' --max-time 60 \
+              "${PUBLIC_ENDPOINT%/}/$BUCKET_PREFIX/$ref.tar.gz" || true)"
+            [ "$code" = 200 ] && have=true
+            where="in the bucket (HTTP $code)"
+          else
+            count="$(curl -fsS --max-time 60 -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/artifacts?name=physlib-index-$ref&per_page=100" \
+              | python3 -c 'import json, sys
+          print(sum(1 for a in json.load(sys.stdin)["artifacts"] if not a["expired"]))' || echo 0)"
+            [ "$count" -gt 0 ] && have=true
+            where="among this repository's artifacts ($count found)"
+          fi
+          if [ "$have" = true ] && [ "$FORCE" != true ]; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Physlib $ref already has an index $where; nothing to do"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::building the index of Physlib $ref (looked $where; force=$FORCE)"
+          fi
+
   index:
+    needs: resolve
+    if: ${{ needs.resolve.outputs.build == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 240
     outputs:
       packed: ${{ steps.pack.outputs.packed }}
     env:
-      PHYSLIB_REF: ${{ inputs.physlib_ref || 'd577e9393539346decbdec8d38553ed9aa9fdd24' }}
+      PHYSLIB_REF: ${{ needs.resolve.outputs.ref }}
       LEAN_EXPLORE_DATA_DIR: ${{ github.workspace }}/data
       HF_HUB_DISABLE_XET: "1"
     steps:
@@ -234,12 +303,12 @@ jobs:
   # the repository or from the archive: it checks the one file the index job produced,
   # then uploads it with curl.
   publish:
-    needs: index
+    needs: [resolve, index]
     if: ${{ needs.index.outputs.packed == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      PHYSLIB_REF: ${{ inputs.physlib_ref || 'd577e9393539346decbdec8d38553ed9aa9fdd24' }}
+      PHYSLIB_REF: ${{ needs.resolve.outputs.ref }}
     steps:
       - name: Download the index
         uses: actions/download-artifact@v4
