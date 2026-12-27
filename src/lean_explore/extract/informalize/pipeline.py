@@ -287,6 +287,30 @@ async def generator_for_run(
             await close()
 
 
+async def _describe_from_docstrings(
+    search_db_engine: AsyncEngine,
+    limit: int | None,
+    ranks: dict[str, int],
+    exclude: Collection[str],
+    commit_batch_size: int,
+) -> None:
+    """Describe the declarations that lack a description by their docstrings.
+
+    Args:
+        search_db_engine: Async database engine for the search database.
+        limit: Maximum number of declarations to process (None for all).
+        ranks: The order of the packages to describe, by registry name.
+        exclude: Names of declarations to leave without a description.
+        commit_batch_size: Number of updates to batch before committing.
+    """
+    async with AsyncSession(search_db_engine, expire_on_commit=False) as session:
+        rows = await _get_rows_to_process(session, limit, ranks)
+        rows = [row for row in rows if row[1] not in exclude]
+        if rows:
+            await _ensure_fingerprint_table(session)
+            await docstrings.describe_from_docstrings(session, rows, commit_batch_size)
+
+
 # --- Public API ---
 
 
@@ -351,14 +375,9 @@ async def informalize_declarations(
 
     ranks = _package_ranks(packages)
     if provider == docstrings.PROVIDER and generator is None:
-        async with AsyncSession(search_db_engine, expire_on_commit=False) as session:
-            rows = await _get_rows_to_process(session, limit, ranks)
-            rows = [row for row in rows if row[1] not in exclude]
-            if rows:
-                await _ensure_fingerprint_table(session)
-                await docstrings.describe_from_docstrings(
-                    session, rows, commit_batch_size
-                )
+        await _describe_from_docstrings(
+            search_db_engine, limit, ranks, exclude, commit_batch_size
+        )
         return
     logger.info("Discovering existing databases for cache...")
     cache = load_informalization_cache(discover_database_files())
