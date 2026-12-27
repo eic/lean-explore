@@ -148,6 +148,34 @@ jobs:
             --no-parse-docs --informalize --informalize-provider docstring \
             --no-embeddings --no-index
 
+      # The model's own precision (bfloat16) is fast only on processors with native support,
+      # and runners differ. Time both on a small sample and embed with the faster one.
+      - name: Choose the embedding precision
+        run: |
+          grep -m1 "model name" /proc/cpuinfo
+          python - <<'PY'
+          import os, time, torch
+          from sentence_transformers import SentenceTransformer
+          flags = open("/proc/cpuinfo").read()
+          print("threads", torch.get_num_threads())
+          print("cpu features", [f for f in ("avx2", "avx512f", "avx512_bf16", "amx_tile") if f in flags])
+          texts = [" ".join(f"word{i}" for i in range(60))] * 8
+          rates = {}
+          for name, kwargs in (("default", {}), ("float32", {"model_kwargs": {"torch_dtype": torch.float32}})):
+              model = SentenceTransformer("Qwen/Qwen3-Embedding-0.6B", device="cpu", **kwargs)
+              model.max_seq_length = 512
+              model.encode(texts[:1], batch_size=8)
+              start = time.time()
+              model.encode(texts, batch_size=8)
+              rates[name] = len(texts) / (time.time() - start)
+              print(f"{name}: {next(model.parameters()).dtype}, {rates[name]:.2f} texts/s")
+              del model
+          if rates["float32"] > rates["default"]:
+              with open(os.environ["GITHUB_ENV"], "a") as env:
+                  env.write("LEAN_EXPLORE_EMBEDDING_DTYPE=float32\n")
+              print("embedding in float32")
+          PY
+
       # In batches, each committed to the database, with the time each took: a run that is stopped
       # keeps what it embedded (saved below), and the log shows the rate.
       - name: Embed

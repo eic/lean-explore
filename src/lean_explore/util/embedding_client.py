@@ -69,6 +69,12 @@ class EmbeddingClient:
             import torch
 
             model_kwargs["torch_dtype"] = torch.float16
+        # The model's own precision (bfloat16 for Qwen3) is fast only on processors with
+        # native support; elsewhere float32 can be many times faster.
+        if os.getenv("LEAN_EXPLORE_EMBEDDING_DTYPE") == "float32":
+            import torch
+
+            model_kwargs["torch_dtype"] = torch.float32
         options: dict[str, Any] = {"model_kwargs": model_kwargs} if model_kwargs else {}
         self.model: Any = SentenceTransformer(model_name, device=self.device, **options)
 
