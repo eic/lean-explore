@@ -23,7 +23,7 @@ permissions:
 jobs:
   index:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 240
     env:
       PHYSLIB_REF: ${{ inputs.physlib_ref || 'd577e9393539346decbdec8d38553ed9aa9fdd24' }}
       LEAN_EXPLORE_DATA_DIR: ${{ github.workspace }}/data
@@ -65,7 +65,7 @@ jobs:
 
       # An earlier index: embeddings are reused for docstrings that did not change.
       - name: Restore the earlier index
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: data
           key: physlib-index-${{ env.PHYSLIB_REF }}-${{ github.run_id }}
@@ -90,10 +90,35 @@ jobs:
             --no-parse-docs --informalize --informalize-provider docstring \
             --no-embeddings --no-index
 
+      # In batches, each committed to the database, with the time each took: a run that is stopped
+      # keeps what it embedded (saved below), and the log shows the rate.
       - name: Embed
         run: |
-          python -m lean_explore.extract --registry registry.json \
-            --no-parse-docs --no-informalize --embeddings --no-index
+          nproc; free -g | sed -n 2p
+          left() {
+            python - <<'PY'
+          import glob, sqlite3
+          db = sorted(glob.glob("data/*/lean_explore.db"))[-1]
+          print(sqlite3.connect(db).execute(
+              "select count(*) from declarations where informalization is not null"
+              " and informalization_embedding is null").fetchone()[0])
+          PY
+          }
+          while n="$(left)"; [ "$n" -gt 0 ]; do
+            start=$(date +%s)
+            python -m lean_explore.extract --registry registry.json \
+              --no-parse-docs --no-informalize --embeddings --embedding-limit 2000 --no-index \
+              2>&1 | grep -E "Applied|Generated|Error|error" || true
+            echo "left before this batch: $n; batch took $(( $(date +%s) - start )) s"
+            [ "$(left)" -lt "$n" ] || { echo "no progress"; exit 1; }
+          done
+
+      - name: Save the embeddings so far
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: data
+          key: physlib-index-${{ env.PHYSLIB_REF }}-${{ github.run_id }}
 
       - name: Build the indices
         run: |
