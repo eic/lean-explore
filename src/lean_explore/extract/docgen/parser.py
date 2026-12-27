@@ -36,6 +36,7 @@ from lean_explore.extract.docgen.sqlite_reader import (
     validate_docgen_sqlite,
 )
 from lean_explore.extract.docgen.writer import insert_declarations_batch
+from lean_explore.extract.name_clashes import NameClash, note_clashes, write_clashes
 from lean_explore.extract.packages.config import ExtractionMethod
 from lean_explore.extract.packages.registry import PACKAGE_REGISTRY
 from lean_explore.extract.packages.workspace import get_extraction_order
@@ -62,11 +63,15 @@ class Extraction:
         refused: Why each package that was not read, or not to the end, was
             left out, by name. None of its declarations are in the list.
         limited: Of which packages declarations were left out, and how many.
+        clashes: The declarations of curated packages whose name an earlier
+            curated package has. They are in the list, and are skipped where
+            the rows are written.
     """
 
     declarations: list[Declaration]
     refused: dict[str, str] = field(default_factory=dict)
     limited: dict[str, str] = field(default_factory=dict)
+    clashes: list[NameClash] = field(default_factory=list)
 
 
 def _api_docs_path(workspace_path: Path) -> Path:
@@ -235,6 +240,8 @@ def _read_curated(
     limited: dict[str, str] = {}
     known_names: set[str] = set()
     names_of: dict[str, list[str]] = {}
+    owners: dict[str, tuple[str, str]] = {}
+    clashes: list[NameClash] = []
     for package_name in package_names:
         read = _extract_package(lean_root, package_name, known_names)
         read, over_cap = limit_declarations(
@@ -242,6 +249,7 @@ def _read_curated(
         )
         _note_limited(limited, package_name, ParsedPackage(read, over_cap))
         _log_names_taken(package_name, read, known_names)
+        clashes.extend(note_clashes(package_name, read, owners))
         for declaration in read:
             declaration.package = package_name
         names_of[package_name] = [declaration.name for declaration in read]
@@ -253,7 +261,7 @@ def _read_curated(
     declarations, projection_count = filter_auto_generated_projections(declarations)
     if projection_count > 0:
         logger.info("Filtered %d auto-generated 'to*' projections", projection_count)
-    return Extraction(declarations, limited=limited), names_of
+    return Extraction(declarations, limited=limited, clashes=clashes), names_of
 
 
 def _warn_if_empty(lean_root: Path, package_name: str, names: Collection[str]) -> None:
@@ -373,7 +381,9 @@ async def extract_declarations(engine: AsyncEngine, batch_size: int = 1000) -> N
     Automatically detects whether each package uses the newer SQLite format
     (api-docs.db from doc-gen4 >= v4.29.0-rc2) or the legacy BMP JSON format.
     Package workspaces are read from ``lean/`` relative to the current
-    working directory.
+    working directory. The declarations left out because another package has
+    their name are listed in a file next to a database that is a file (see
+    :mod:`lean_explore.extract.name_clashes`).
 
     Args:
         engine: SQLAlchemy async engine for database connection.
@@ -382,7 +392,11 @@ async def extract_declarations(engine: AsyncEngine, batch_size: int = 1000) -> N
     Raises:
         FileNotFoundError: If no declarations were extracted from any package.
     """
-    all_declarations = extract_all_packages(Path("lean")).declarations
+    extraction = extract_all_packages(Path("lean"))
+    all_declarations = extraction.declarations
+    database = engine.url.database
+    if database and database != ":memory:":
+        write_clashes(Path(database).parent, extraction.clashes)
 
     async with AsyncSession(engine) as session:
         inserted_count = await insert_declarations_batch(
