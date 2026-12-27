@@ -23,6 +23,7 @@ from lean_explore.extract.packages.repository_url import (
     RepositoryAddressError,
     canonical_repository,
 )
+from lean_explore.extract.packages.used_by import MAX_USING_PACKAGES, UsedBy
 
 DEFAULT_BRANCH_REF = "HEAD"
 """Ref meaning the repository's default branch."""
@@ -68,6 +69,8 @@ class RegistryPackage:
         depends_on: Registry names of the packages it imports.
         max_declarations: Most declarations to take from the package, if the
             entry sets a cap.
+        used_by: Index only the modules that the named packages build on,
+            if the entry says so.
         curated: Whether the entry is of the first registry file.
     """
 
@@ -80,6 +83,7 @@ class RegistryPackage:
     module_prefixes: tuple[str, ...] = ()
     depends_on: tuple[str, ...] = ()
     max_declarations: int | None = None
+    used_by: UsedBy | None = None
     curated: bool = True
 
     @property
@@ -175,6 +179,37 @@ def _cap(entry: Mapping[str, object], problems: list[str]) -> int | None:
     return None
 
 
+def _used_by(entry: Mapping[str, object], problems: list[str]) -> UsedBy | None:
+    """Read the optional restriction to the modules that other packages use."""
+    value = entry.get("used_by")
+    if value is None:
+        return None
+    problem = "used_by must be an object with packages, a list of registry names"
+    if not isinstance(value, dict) or set(value) - {
+        "packages",
+        "min_importers",
+        "transitive",
+    }:
+        problems.append(problem)
+        return None
+    packages = value.get("packages")
+    count, transitive = value.get("min_importers", 1), value.get("transitive", True)
+    if (
+        not isinstance(packages, list)
+        or not 1 <= len(packages) <= MAX_USING_PACKAGES
+        or not all(isinstance(n, str) and _NAME.fullmatch(n) for n in packages)
+    ):
+        problems.append(problem)
+        return None
+    if not isinstance(count, int) or isinstance(count, bool) or count < 1:
+        problems.append("used_by.min_importers must be a positive integer")
+        return None
+    if not isinstance(transitive, bool):
+        problems.append("used_by.transitive must be true or false")
+        return None
+    return UsedBy(tuple(packages), count, transitive)
+
+
 def _module_root(entry: Mapping[str, object], problems: list[str]) -> str:
     """Read the optional directory that module names are counted from."""
     root = _text({"module_root": "", **entry}, "module_root", _MODULE_ROOT)
@@ -249,6 +284,7 @@ def parse_package(
         ),
         depends_on=_string_list(entry, "depends_on", MAX_LIST_ENTRIES, problems),
         max_declarations=_cap(entry, problems),
+        used_by=_used_by(entry, problems),
         module_root=_module_root(entry, problems),
     )
     problems.extend(_list_problems(package))

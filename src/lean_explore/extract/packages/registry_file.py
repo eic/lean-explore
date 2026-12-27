@@ -294,6 +294,7 @@ def to_package_config(package: RegistryPackage) -> PackageConfig:
         include=include,
         git_ref=None if floating else pinned,
         max_declarations=package.max_declarations,
+        used_by=package.used_by,
         curated=package.curated,
     )
 

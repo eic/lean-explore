@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 
 from lean_explore.extract.packages.globs import matches_any
+from lean_explore.extract.packages.used_by import UsedBy
 
 
 class VersionStrategy(Enum):
@@ -80,6 +81,12 @@ class PackageConfig:
 
     A package that a discovery tool found and that has no cap is held to the
     default of ``lean_explore.extract.source.parse_worker.PARSE_SETTINGS``.
+    """
+
+    used_by: UsedBy | None = None
+    """Index only the modules that the named packages build on; None for all.
+
+    See :mod:`lean_explore.extract.source.usage`.
     """
 
     curated: bool = True

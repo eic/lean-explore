@@ -26,6 +26,7 @@ from typing import Any
 
 from lean_explore.extract.docgen.lean_source import select_source_lines
 from lean_explore.extract.packages.config import PackageConfig
+from lean_explore.extract.packages.used_by import UsedBy
 from lean_explore.extract.source.context import context_source_files
 from lean_explore.extract.source.fetch import read_commit, source_directory
 from lean_explore.extract.source.files import lean_files
@@ -33,6 +34,7 @@ from lean_explore.extract.source.statement_context import (
     StatementContext,
     statement_contexts,
 )
+from lean_explore.extract.source.usage import restricted_to_used
 from lean_explore.extract.types import Declaration
 
 logger = logging.getLogger(__name__)
@@ -331,6 +333,26 @@ def parse_package_sources(
     return [declaration for declaration, _ in rows.values()]
 
 
+def _user_files(lean_root: Path, used_by: UsedBy) -> list[Path]:
+    """List the Lean files of the packages whose imports restrict another.
+
+    Raises:
+        RuntimeError: If one of them is not a registered source package with
+            a checkout, as the restriction would then silently be wrong.
+    """
+    from lean_explore.extract.packages.registry import PACKAGE_REGISTRY
+
+    files: list[Path] = []
+    for name in used_by.packages:
+        user = PACKAGE_REGISTRY.get(name)
+        checkout = source_directory(lean_root, name)
+        if user is None or not (checkout / ".git").exists():
+            raise RuntimeError(f"used_by names {name}, whose sources are not here")
+        root = checkout / user.source_subdirectory.strip("/")
+        files.extend(package_files(root, user.should_include_file, checkout))
+    return files
+
+
 def extract_source_package(
     lean_root: Path,
     package_config: PackageConfig,
@@ -364,10 +386,19 @@ def extract_source_package(
         package_config.name,
         len(context_paths),
     )
+    include_file = package_config.should_include_file
+    if package_config.used_by is not None:
+        include_file = restricted_to_used(
+            include_file,
+            package_config.used_by,
+            directory,
+            repository_root,
+            _user_files(lean_root, package_config.used_by),
+        )
     return parse_package_sources(
         directory,
         link_base,
-        package_config.should_include_file,
+        include_file,
         known_names=known_names,
         context_paths=context_paths,
         repository_root=repository_root,
