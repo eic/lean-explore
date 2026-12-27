@@ -386,7 +386,7 @@ def extract_source_package(
         package_config.name,
         len(context_paths),
     )
-    include_file = package_config.should_include_file
+    include_file: Callable[[str, str], bool] = package_config.should_include_file
     if package_config.used_by is not None:
         include_file = restricted_to_used(
             include_file,
