@@ -99,6 +99,21 @@ class TestEmbeddingClientInit:
         assert cpu.model.options == {}
         assert EmbeddingClient(model_name="m", device="cuda").model.options == {}
 
+    def test_a_known_model_is_loaded_at_its_pinned_revision(self, stub_st, monkeypatch):
+        """A pinned model gets its revision, or the env var's; others get none."""
+        from lean_explore.util.embedding_client import MODEL_REVISIONS
+
+        monkeypatch.delenv("LEAN_EXPLORE_EMBEDDING_REVISION", raising=False)
+        name, revision = next(iter(MODEL_REVISIONS.items()))
+        assert EmbeddingClient(model_name=name, device="cpu").model.options == {
+            "revision": revision
+        }
+        assert EmbeddingClient(model_name="m", device="cpu").model.options == {}
+        monkeypatch.setenv("LEAN_EXPLORE_EMBEDDING_REVISION", "abc")
+        assert EmbeddingClient(model_name=name, device="cpu").model.options == {
+            "revision": "abc"
+        }
+
     def test_explicit_device_is_passed_to_model(self, stub_st):
         """An explicit device skips detection and is forwarded to the model."""
         with patch("lean_explore.util.device.torch") as mock_torch:

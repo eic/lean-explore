@@ -17,6 +17,23 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_BATCH_SIZE = 8
 
+# Vectors of an index and of the queries put to it are comparable only if one model
+# made both, and a model's name on the Hugging Face Hub can come to mean other weights.
+# A model named here is loaded at this commit of its repository there.
+MODEL_REVISIONS = {
+    "Qwen/Qwen3-Embedding-0.6B": "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3",
+}
+
+
+def model_revision(model_name: str) -> str | None:
+    """Return the Hub revision to load a model at, or None for its newest.
+
+    The LEAN_EXPLORE_EMBEDDING_REVISION env var, if set, replaces the pinned one.
+    """
+    return os.getenv("LEAN_EXPLORE_EMBEDDING_REVISION") or MODEL_REVISIONS.get(
+        model_name
+    )
+
 
 class EmbeddingResponse(BaseModel):
     """Response from embedding generation."""
@@ -76,6 +93,9 @@ class EmbeddingClient:
 
             model_kwargs["torch_dtype"] = torch.float32
         options: dict[str, Any] = {"model_kwargs": model_kwargs} if model_kwargs else {}
+        revision = model_revision(model_name)
+        if revision:
+            options["revision"] = revision
         self.model: Any = SentenceTransformer(model_name, device=self.device, **options)
 
         # Set max sequence length if specified
